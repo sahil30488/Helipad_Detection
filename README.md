@@ -44,3 +44,5 @@ python src/main.py --health -v
 Outputs: `outputs/*_annotated.mp4` and `outputs/detection_log_*.csv`.
 
 Tunables: `configs/default.yaml` (`smoothing`, `state_machine.vote_*`, `tracking.redetect_*`).
+
+Runtime note: create one `HelipadPipeline` per video/stream and run it on a single thread. The dual trackers share one ONNX Runtime session by design.
