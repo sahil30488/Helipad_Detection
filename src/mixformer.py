@@ -126,9 +126,20 @@ def _clip_xywh(box: List[float], H: int, W: int, margin: int = 0) -> List[float]
 def create_mixformer_session(onnx_path: str | Path, device: str = "cuda") -> ort.InferenceSession:
     """Create a shared ONNX Runtime session (reuse across helicopter + helipad trackers)."""
     providers: List[Any]
-    if str(device).startswith("cuda") and "CUDAExecutionProvider" in ort.get_available_providers():
+    device_s = str(device).strip().lower()
+    device_id = 0
+    if device_s.startswith("cuda:"):
+        try:
+            device_id = int(device_s.split(":", 1)[1])
+        except Exception:
+            device_id = 0
+    if device_id > 0 and torch.cuda.is_available():
+        n = int(torch.cuda.device_count())
+        if n <= 0 or device_id >= n:
+            device_id = 0
+    if device_s.startswith("cuda") and "CUDAExecutionProvider" in ort.get_available_providers():
         providers = [
-            ("CUDAExecutionProvider", {"device_id": 0}),
+            ("CUDAExecutionProvider", {"device_id": max(0, device_id)}),
             "CPUExecutionProvider",
         ]
     else:

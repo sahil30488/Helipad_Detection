@@ -161,9 +161,9 @@ def resolve_device(requested: str) -> str:
         except Exception:
             return "cpu"
     if req.isdigit():
-        return "cuda"
+        return f"cuda:{req}"
     if req.startswith("cuda"):
-        return "cuda"
+        return req if ":" in req else "cuda:0"
     return "cpu"
 
 
