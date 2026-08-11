@@ -42,6 +42,7 @@ class HelipadPipeline:
         template_factor: float = 2.0,
         template_size: int = 112,
         update_interval: int = 200,
+        detector_prompts: Sequence[str] = ("helicopter", "helipad"),
     ) -> None:
         self.detector = detector
         self.mixformer_onnx = str(mixformer_onnx)
@@ -79,6 +80,8 @@ class HelipadPipeline:
 
         self.heli_ema = BoxEMA(heli_ema_alpha)
         self.helipad_ema = BoxEMA(helipad_ema_alpha)
+        prompts = [str(p).strip().lower() for p in detector_prompts if str(p).strip()]
+        self.detector_prompts = tuple(prompts) if prompts else ("helicopter", "helipad")
 
         self._heli_det: Optional[Detection] = None
         self._helipad_det: Optional[Detection] = None
@@ -377,14 +380,14 @@ class HelipadPipeline:
             if weak:
                 run_det = True
                 detect_labels = (
-                    ["helicopter", "helipad"] if self.redetect_both else sorted(weak)
+                    list(self.detector_prompts) if self.redetect_both else sorted(weak)
                 )
                 note_parts.append(f"redetect:{','.join(detect_labels)}")
 
         if run_det:
             detection_ran = True
             if self._frame_idx == 0 or not detect_labels:
-                detect_labels = ["helicopter", "helipad"]
+                detect_labels = list(self.detector_prompts)
             pad_ref = None
             if self._last_helipad_track is not None:
                 pad_ref = self._last_helipad_track.xyxy

@@ -288,6 +288,7 @@ def build_pipeline(cfg: Dict[str, Any], device: str) -> HelipadPipeline:
         template_factor=float(tr_cfg.get("template_factor", 2.0)),
         template_size=int(tr_cfg.get("template_size", 112)),
         update_interval=int(tr_cfg.get("update_interval", 200)),
+        detector_prompts=tuple(det_cfg.get("prompts", ("helicopter", "helipad"))),
     )
 
 
