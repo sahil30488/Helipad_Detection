@@ -71,7 +71,11 @@ def _sample_target(
     search_area_factor: float,
     output_sz: int,
 ) -> Tuple[np.ndarray, float]:
+    if im is None or getattr(im, "size", 0) == 0 or im.ndim < 2:
+        raise ValueError("Empty/invalid frame for MixFormer crop")
     x, y, w, h = [float(v) for v in target_bb]
+    if not math.isfinite(w) or not math.isfinite(h) or w <= 0 or h <= 0:
+        raise ValueError(f"Invalid MixFormer bbox wh=({w}, {h})")
     crop_sz = math.ceil(math.sqrt(max(1.0, w * h)) * search_area_factor)
     if crop_sz < 1:
         raise ValueError("Too small bounding box for MixFormer crop")
@@ -86,10 +90,22 @@ def _sample_target(
     y1_pad = int(max(0, -y1))
     y2_pad = int(max(y2 - im.shape[0] + 1, 0))
 
-    im_crop = im[y1 + y1_pad : y2 - y2_pad, x1 + x1_pad : x2 - x2_pad, :]
-    im_crop_padded = cv2.copyMakeBorder(
-        im_crop, y1_pad, y2_pad, x1_pad, x2_pad, cv2.BORDER_CONSTANT
-    )
+    y_a, y_b = y1 + y1_pad, y2 - y2_pad
+    x_a, x_b = x1 + x1_pad, x2 - x2_pad
+    channels = im.shape[2] if im.ndim == 3 else 1
+    if y_b <= y_a or x_b <= x_a:
+        # Fully outside the frame — blank pad instead of an empty slice crash.
+        im_crop_padded = np.zeros((crop_sz, crop_sz, channels), dtype=im.dtype)
+    else:
+        im_crop = im[y_a:y_b, x_a:x_b, ...] if im.ndim == 3 else im[y_a:y_b, x_a:x_b]
+        if im_crop.size == 0:
+            im_crop_padded = np.zeros((crop_sz, crop_sz, channels), dtype=im.dtype)
+        else:
+            im_crop_padded = cv2.copyMakeBorder(
+                im_crop, y1_pad, y2_pad, x1_pad, x2_pad, cv2.BORDER_CONSTANT
+            )
+    if im_crop_padded.size == 0 or min(im_crop_padded.shape[:2]) < 1:
+        raise ValueError("MixFormer crop collapsed to empty image")
     resize_factor = output_sz / float(crop_sz)
     im_crop_padded = cv2.resize(im_crop_padded, (output_sz, output_sz))
     return im_crop_padded, resize_factor
