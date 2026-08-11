@@ -299,6 +299,7 @@ def process_video(
     write_video: bool,
     codec: str,
     annotated_suffix: str,
+    csv_name: str = "detection_log.csv",
     max_frames: Optional[int] = None,
     max_consecutive_errors: int = 30,
 ) -> Path:
@@ -314,7 +315,10 @@ def process_video(
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     stem = Path(label).stem
     out_video = output_dir / f"{stem}{annotated_suffix}"
-    csv_path = output_dir / f"detection_log_{stamp}.csv"
+    csv_base = Path(csv_name).name or "detection_log.csv"
+    csv_stem = Path(csv_base).stem or "detection_log"
+    csv_ext = Path(csv_base).suffix or ".csv"
+    csv_path = output_dir / f"{csv_stem}_{stamp}{csv_ext}"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     writer = None
@@ -566,6 +570,7 @@ def main() -> None:
                 write_video=not args.no_write,
                 codec=str(out_cfg.get("codec", "mp4v")),
                 annotated_suffix=str(out_cfg.get("annotated_suffix", "_annotated.mp4")),
+                csv_name=str(out_cfg.get("csv_name", "detection_log.csv")),
                 max_frames=args.max_frames,
             )
         except Exception:
