@@ -22,18 +22,22 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     (out / "CHANGE.txt").write_text(desc.strip() + "\n", encoding="utf-8")
 
+    # Suites live under data/videos/ (repo-root real_test/test_videos are absent).
+    video_root = ROOT / "data" / "videos"
     suites = [
-        ("real_test", out / "real_test"),
-        ("test_videos", out / "test_videos"),
+        ("real_test", video_root / "real_test", out / "real_test"),
+        ("test_videos", video_root / "test_videos", out / "test_videos"),
     ]
     t0 = time.perf_counter()
-    for source, dest in suites:
+    for name, source, dest in suites:
+        if not source.is_dir():
+            raise FileNotFoundError(f"Suite dir missing: {source}")
         dest.mkdir(parents=True, exist_ok=True)
         cmd = [
             sys.executable,
             str(ROOT / "src" / "main.py"),
             "--source",
-            str(ROOT / source),
+            str(source),
             "--output-dir",
             str(dest),
             "--device",

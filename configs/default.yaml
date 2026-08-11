@@ -1,7 +1,8 @@
 # EfficientSAM3 (SAM3-LiteText) + MixFormerV2-S helipad state pipeline
 
 paths:
-  input_dir: Helipad_Data
+  # Videos live under data/videos/ (not repo-root Helipad_Data).
+  input_dir: data/videos/Helipad_Data
   output_dir: outputs
   mixformer_onnx: weights/mixformer_v2_sim.onnx
 

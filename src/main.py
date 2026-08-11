@@ -384,7 +384,7 @@ def main() -> None:
     paths = cfg.get("paths", {})
     out_cfg = cfg.get("output", {})
 
-    input_dir = ROOT / paths.get("input_dir", "Helipad_Data")
+    input_dir = ROOT / paths.get("input_dir", "data/videos/Helipad_Data")
     output_dir = Path(args.output_dir) if args.output_dir else ROOT / paths.get("output_dir", "outputs")
     sources = resolve_sources(args.source, input_dir)
 
