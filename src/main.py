@@ -47,6 +47,65 @@ CSV_FIELDS = [
 VIDEO_EXTS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 SourceKind = Union[Path, int, str]
 
+# Tuned keys that must be present. Code fallbacks historically disagreed with
+# configs/default.yaml (e.g. vote 12/15 vs 10/14) — missing keys must fail loud.
+REQUIRED_CONFIG_KEYS: Dict[str, Any] = {
+    "paths": ("input_dir", "output_dir", "mixformer_onnx"),
+    "device": None,
+    "detection": (
+        "model_id",
+        "score_threshold",
+        "helicopter_score_threshold",
+        "mask_threshold",
+        "max_helipad_area_frac",
+        "heli_switch_margin_px",
+        "prompts",
+    ),
+    "tracking": (
+        "redetect_score",
+        "redetect_both",
+        "global_redetect_every_n_frames",
+        "missing_helicopter_redetect_every_n_frames",
+        "missing_helipad_redetect_every_n_frames",
+        "helicopter_track_every_n_frames",
+        "helipad_track_every_n_frames",
+        "helipad_hold_max_frames",
+        "helipad_min_update_iou",
+        "helipad_search_every_n_frames",
+        "helipad_update_interval",
+        "search_factor",
+        "search_size",
+        "template_factor",
+        "template_size",
+        "update_interval",
+    ),
+    "smoothing": ("heli_ema_alpha", "helipad_ema_alpha"),
+    "state_machine": (
+        "stationary_px",
+        "stationary_frames",
+        "area_window",
+        "distance_window",
+        "grow_ratio",
+        "shrink_ratio",
+        "distance_increase_ratio",
+        "distance_decrease_ratio",
+        "unknown_distance_increase_ratio",
+        "unknown_distance_decrease_ratio",
+        "unknown_x_vs_y_min_ratio",
+        "vote_window",
+        "vote_majority",
+        "landing_to_taking_off_move_frac",
+        "taking_off_to_landing_move_frac",
+        "landed_exit_move_frac",
+        "unknown_to_taking_off_move_frac",
+        "move_smooth_frames",
+        "heli_miss_hold_frames",
+        "contact_dilate_px",
+        "use_helipad_relative_area",
+    ),
+    "output": ("codec", "annotated_suffix", "csv_name"),
+}
+
 
 def setup_logging(verbose: bool = False) -> None:
     logging.basicConfig(
@@ -59,7 +118,37 @@ def setup_logging(verbose: bool = False) -> None:
 
 def load_config(path: Path) -> Dict[str, Any]:
     with open(path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        raw = yaml.safe_load(f)
+    if not isinstance(raw, dict):
+        raise ValueError(f"Config must be a mapping: {path}")
+    validate_config(raw, path=path)
+    return raw
+
+
+def validate_config(cfg: Dict[str, Any], path: Optional[Path] = None) -> None:
+    """Require all tuned keys; refuse silent fallback to mismatched code defaults."""
+    missing: List[str] = []
+    for section, keys in REQUIRED_CONFIG_KEYS.items():
+        if section not in cfg or cfg[section] is None:
+            missing.append(section)
+            continue
+        if keys is None:
+            continue
+        block = cfg[section]
+        if not isinstance(block, dict):
+            missing.append(section)
+            continue
+        for key in keys:
+            if key not in block or block[key] is None:
+                missing.append(f"{section}.{key}")
+    if missing:
+        where = f" in {path}" if path is not None else ""
+        raise ValueError(
+            "Config missing required key(s)"
+            f"{where}: {', '.join(missing)}. "
+            "Refusing to run with silent code defaults that may disagree with "
+            "configs/default.yaml."
+        )
 
 
 def resolve_device(requested: str) -> str:
@@ -114,18 +203,19 @@ def build_pipeline(cfg: Dict[str, Any], device: str) -> HelipadPipeline:
     sm_smooth = cfg.get("smoothing", {})
     paths = cfg.get("paths", {})
 
+    # Fallbacks match configs/default.yaml (defense if validate_config is bypassed).
     detector = EfficientSam3Detector(
         model_id=det_cfg.get("model_id", "vil-uob/sam3-litetext-s0"),
         device=device,
-        score_threshold=float(det_cfg.get("score_threshold", 0.40)),
+        score_threshold=float(det_cfg.get("score_threshold", 0.30)),
         helicopter_score_threshold=float(
             det_cfg.get(
                 "helicopter_score_threshold",
-                det_cfg.get("score_threshold", 0.40),
+                det_cfg.get("score_threshold", 0.60),
             )
         ),
         mask_threshold=float(det_cfg.get("mask_threshold", 0.50)),
-        max_helipad_area_frac=float(det_cfg.get("max_helipad_area_frac", 0.30)),
+        max_helipad_area_frac=float(det_cfg.get("max_helipad_area_frac", 0.60)),
         heli_switch_margin_px=float(det_cfg.get("heli_switch_margin_px", 40.0)),
     )
     sm = StateMachine(
@@ -135,8 +225,8 @@ def build_pipeline(cfg: Dict[str, Any], device: str) -> HelipadPipeline:
         distance_window=int(sm_cfg.get("distance_window", 15)),
         grow_ratio=float(sm_cfg.get("grow_ratio", 1.05)),
         shrink_ratio=float(sm_cfg.get("shrink_ratio", 0.95)),
-        distance_increase_ratio=float(sm_cfg.get("distance_increase_ratio", 1.04)),
-        distance_decrease_ratio=float(sm_cfg.get("distance_decrease_ratio", 0.96)),
+        distance_increase_ratio=float(sm_cfg.get("distance_increase_ratio", 1.02)),
+        distance_decrease_ratio=float(sm_cfg.get("distance_decrease_ratio", 0.98)),
         unknown_distance_increase_ratio=float(
             sm_cfg.get("unknown_distance_increase_ratio", 1.02)
         ),
@@ -144,8 +234,8 @@ def build_pipeline(cfg: Dict[str, Any], device: str) -> HelipadPipeline:
             sm_cfg.get("unknown_distance_decrease_ratio", 0.995)
         ),
         unknown_x_vs_y_min_ratio=float(sm_cfg.get("unknown_x_vs_y_min_ratio", 0.25)),
-        vote_window=int(sm_cfg.get("vote_window", 15)),
-        vote_majority=int(sm_cfg.get("vote_majority", 12)),
+        vote_window=int(sm_cfg.get("vote_window", 14)),
+        vote_majority=int(sm_cfg.get("vote_majority", 10)),
         landing_to_taking_off_move_frac=float(
             sm_cfg.get(
                 "landing_to_taking_off_move_frac",
@@ -164,7 +254,7 @@ def build_pipeline(cfg: Dict[str, Any], device: str) -> HelipadPipeline:
         ),
         move_smooth_frames=int(sm_cfg.get("move_smooth_frames", 5)),
         heli_miss_hold_frames=int(sm_cfg.get("heli_miss_hold_frames", 5)),
-        contact_dilate_px=int(sm_cfg.get("contact_dilate_px", 6)),
+        contact_dilate_px=int(sm_cfg.get("contact_dilate_px", 10)),
         use_helipad_relative_area=bool(sm_cfg.get("use_helipad_relative_area", True)),
     )
     onnx = ROOT / paths.get("mixformer_onnx", "weights/mixformer_v2_sim.onnx")
@@ -179,13 +269,13 @@ def build_pipeline(cfg: Dict[str, Any], device: str) -> HelipadPipeline:
         redetect_both=bool(tr_cfg.get("redetect_both", False)),
         global_redetect_every_n_frames=int(tr_cfg.get("global_redetect_every_n_frames", 0)),
         missing_helicopter_redetect_every_n_frames=int(
-            tr_cfg.get("missing_helicopter_redetect_every_n_frames", 0)
+            tr_cfg.get("missing_helicopter_redetect_every_n_frames", 10)
         ),
         missing_helipad_redetect_every_n_frames=int(
-            tr_cfg.get("missing_helipad_redetect_every_n_frames", 0)
+            tr_cfg.get("missing_helipad_redetect_every_n_frames", 10)
         ),
-        helicopter_track_every_n_frames=int(tr_cfg.get("helicopter_track_every_n_frames", 1)),
-        helipad_track_every_n_frames=int(tr_cfg.get("helipad_track_every_n_frames", 1)),
+        helicopter_track_every_n_frames=int(tr_cfg.get("helicopter_track_every_n_frames", 3)),
+        helipad_track_every_n_frames=int(tr_cfg.get("helipad_track_every_n_frames", 35)),
         helipad_hold_max_frames=int(tr_cfg.get("helipad_hold_max_frames", 45)),
         helipad_min_update_iou=float(tr_cfg.get("helipad_min_update_iou", 0.35)),
         helipad_search_every_n_frames=int(tr_cfg.get("helipad_search_every_n_frames", 30)),
