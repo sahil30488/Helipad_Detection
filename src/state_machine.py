@@ -184,6 +184,20 @@ class StateMachine:
         self._state_dist_max = None
         self._scale = None
 
+    def clear_pad_relative_history(self) -> None:
+        """Drop distances/gaps tied to the previous pad after unlock/clear.
+
+        Keeps heli centroids, area trend, and vote/published state so a padless
+        stretch does not invent LANDING/TAKING_OFF from stale pad-relative cues.
+        """
+        self._distances.clear()
+        self._y_gaps.clear()
+        self._x_gaps.clear()
+        self._recent_distances.clear()
+        self._state_dist_min = None
+        self._state_dist_max = None
+        self._scale = None
+
     def _hold_through_heli_miss(self) -> OpState:
         """Keep history and published manoeuvre during a short tracker dropout."""
         if self.state in (OpState.LANDING, OpState.TAKING_OFF, OpState.LANDED):

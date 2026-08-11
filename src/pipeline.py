@@ -121,6 +121,7 @@ class HelipadPipeline:
         self._last_helipad_track = None
         self._helipad_locked = False
         self._helipad_miss_since = None
+        self.state_machine.clear_pad_relative_history()
         if note_parts is not None:
             note_parts.append("pad_cleared")
 
