@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 from src.detector import EfficientSam3Detector
 from src.pipeline import HelipadPipeline
 from src.state_machine import StateMachine
+from src.types import FrameResult, OpState
 from src.visualizer import annotate
 
 log = logging.getLogger("helipad")
@@ -209,6 +210,7 @@ def process_video(
     codec: str,
     annotated_suffix: str,
     max_frames: Optional[int] = None,
+    max_consecutive_errors: int = 30,
 ) -> Path:
     cap = cv2.VideoCapture(str(source) if not isinstance(source, int) else source)
     if not cap.isOpened():
@@ -226,36 +228,94 @@ def process_video(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     writer = None
-    if write_video:
-        fourcc = cv2.VideoWriter_fourcc(*codec)
-        writer = cv2.VideoWriter(str(out_video), fourcc, fps_in if fps_in > 1e-3 else 24.0, (width, height))
-
-    pipeline.reset()
-    rows: List[Dict[str, Any]] = []
+    csv_file = None
+    writer_csv = None
     idx = 0
+    consecutive_errors = 0
     t_wall0 = time.perf_counter()
+    last_result: Optional[FrameResult] = None
 
-    log.info("Processing %s (%dx%d @ %.1f fps, %s frames)", label, width, height, fps_in, total or "?")
+    try:
+        if write_video:
+            fourcc = cv2.VideoWriter_fourcc(*codec)
+            writer = cv2.VideoWriter(
+                str(out_video), fourcc, fps_in if fps_in > 1e-3 else 24.0, (width, height)
+            )
 
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        if max_frames is not None and idx >= max_frames:
-            break
+        csv_file = open(csv_path, "w", newline="", encoding="utf-8")
+        writer_csv = csv.DictWriter(csv_file, fieldnames=CSV_FIELDS)
+        writer_csv.writeheader()
 
-        t0 = time.perf_counter()
-        result = pipeline.process(frame)
-        dt = time.perf_counter() - t0
-        inst_fps = 1.0 / dt if dt > 1e-9 else 0.0
+        pipeline.reset()
+        log.info(
+            "Processing %s (%dx%d @ %.1f fps, %s frames)",
+            label,
+            width,
+            height,
+            fps_in,
+            total or "?",
+        )
 
-        if write_video and writer is not None:
-            writer.write(annotate(frame, result, fps=inst_fps))
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if max_frames is not None and idx >= max_frames:
+                break
 
-        heli = result.helicopter
-        helipad = result.helipad
-        rows.append(
-            {
+            t0 = time.perf_counter()
+            try:
+                result = pipeline.process(frame)
+                consecutive_errors = 0
+                last_result = result
+            except Exception as exc:
+                consecutive_errors += 1
+                log.exception(
+                    "Frame %d failed (%d consecutive): %s",
+                    idx,
+                    consecutive_errors,
+                    exc,
+                )
+                # Soft-fail: keep last published state when possible so the log continues.
+                state = last_result.state if last_result is not None else OpState.UNKNOWN
+                cand = (
+                    last_result.extras.get("candidate_state", state.value)
+                    if last_result is not None
+                    else state.value
+                )
+                result = FrameResult(
+                    frame_idx=int(getattr(pipeline, "_frame_idx", idx)),
+                    state=state,
+                    helicopter=last_result.helicopter if last_result else None,
+                    helipad=last_result.helipad if last_result else None,
+                    detection_ran=False,
+                    notes=f"frame_error:{type(exc).__name__}",
+                    extras={
+                        "candidate_state": cand,
+                        "heli_track_score": "",
+                        "helipad_track_score": "",
+                    },
+                )
+                if consecutive_errors >= max_consecutive_errors:
+                    log.error(
+                        "Aborting %s after %d consecutive frame errors",
+                        label,
+                        consecutive_errors,
+                    )
+                    break
+
+            dt = time.perf_counter() - t0
+            inst_fps = 1.0 / dt if dt > 1e-9 else 0.0
+
+            if write_video and writer is not None:
+                try:
+                    writer.write(annotate(frame, result, fps=inst_fps))
+                except Exception:
+                    log.exception("annotate/write failed at frame %d", idx)
+
+            heli = result.helicopter
+            helipad = result.helipad
+            row = {
                 "video": label,
                 "frame": result.frame_idx,
                 "timestamp_s": f"{result.frame_idx / max(fps_in, 1e-6):.3f}",
@@ -273,28 +333,26 @@ def process_video(
                 "notes": result.notes,
                 "fps": f"{inst_fps:.2f}",
             }
-        )
-
-        if idx % 30 == 0:
-            log.info(
-                "  frame %d/%s state=%s cand=%s det=%s heli_mf=%s",
-                idx,
-                total or "?",
-                result.state.value,
-                result.extras.get("candidate_state"),
-                result.detection_ran,
-                result.extras.get("heli_track_score"),
-            )
-        idx += 1
-
-    cap.release()
-    if writer is not None:
-        writer.release()
-
-    with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer_csv = csv.DictWriter(f, fieldnames=CSV_FIELDS)
-        writer_csv.writeheader()
-        writer_csv.writerows(rows)
+            writer_csv.writerow(row)
+            if idx % 30 == 0:
+                csv_file.flush()
+                log.info(
+                    "  frame %d/%s state=%s cand=%s det=%s heli_mf=%s",
+                    idx,
+                    total or "?",
+                    result.state.value,
+                    result.extras.get("candidate_state"),
+                    result.detection_ran,
+                    result.extras.get("heli_track_score"),
+                )
+            idx += 1
+    finally:
+        cap.release()
+        if writer is not None:
+            writer.release()
+        if csv_file is not None:
+            csv_file.flush()
+            csv_file.close()
 
     elapsed = time.perf_counter() - t_wall0
     log.info(
@@ -333,17 +391,26 @@ def main() -> None:
     log.info("device=%s  sources=%d  output=%s", device, len(sources), output_dir)
     pipeline = build_pipeline(cfg, device)
 
+    failures = 0
     for source, label in sources:
-        process_video(
-            pipeline,
-            source,
-            label,
-            output_dir,
-            write_video=not args.no_write,
-            codec=str(out_cfg.get("codec", "mp4v")),
-            annotated_suffix=str(out_cfg.get("annotated_suffix", "_annotated.mp4")),
-            max_frames=args.max_frames,
-        )
+        try:
+            process_video(
+                pipeline,
+                source,
+                label,
+                output_dir,
+                write_video=not args.no_write,
+                codec=str(out_cfg.get("codec", "mp4v")),
+                annotated_suffix=str(out_cfg.get("annotated_suffix", "_annotated.mp4")),
+                max_frames=args.max_frames,
+            )
+        except Exception:
+            failures += 1
+            log.exception("Failed source %s — continuing batch", label)
+
+    if failures:
+        log.error("Completed with %d/%d source failures", failures, len(sources))
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
