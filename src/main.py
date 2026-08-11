@@ -457,6 +457,72 @@ def process_video(
     return csv_path
 
 
+def run_health(config_path: Path, device_req: Optional[str] = None) -> int:
+    """Cold-start readiness: config schema, MixFormer weights, ORT providers, torch device.
+
+    Does not download the HF detection model (that is a warm/full init). Exit 0 if
+    batch CLI can start; exit 1 if a required local asset or runtime is missing.
+    """
+    ok = True
+    cfg = load_config(config_path)
+    log.info("health: config OK (%s)", config_path)
+
+    paths = cfg.get("paths", {})
+    onnx = ROOT / paths.get("mixformer_onnx", "weights/mixformer_v2_sim.onnx")
+    if onnx.is_file():
+        log.info("health: mixformer onnx OK (%s, %d bytes)", onnx, onnx.stat().st_size)
+    else:
+        log.error("health: mixformer onnx MISSING (%s)", onnx)
+        ok = False
+
+    try:
+        import onnxruntime as ort
+
+        providers = list(ort.get_available_providers())
+        log.info("health: onnxruntime %s providers=%s", ort.__version__, providers)
+        if not providers:
+            log.error("health: no ORT execution providers")
+            ok = False
+    except Exception as exc:
+        log.error("health: onnxruntime import failed: %s", exc)
+        ok = False
+        providers = []
+
+    device = resolve_device(device_req or cfg.get("device", "auto"))
+    log.info("health: resolved device=%s", device)
+    try:
+        import torch
+
+        log.info(
+            "health: torch %s cuda_available=%s",
+            torch.__version__,
+            torch.cuda.is_available(),
+        )
+        if device == "cuda" and not torch.cuda.is_available():
+            log.error("health: device=cuda but torch.cuda.is_available() is False")
+            ok = False
+        if device == "cuda" and providers and "CUDAExecutionProvider" not in providers:
+            log.warning(
+                "health: torch CUDA ok but ORT lacks CUDAExecutionProvider — MixFormer may run on CPU"
+            )
+    except Exception as exc:
+        log.error("health: torch check failed: %s", exc)
+        ok = False
+
+    input_dir = ROOT / paths.get("input_dir", "data/videos/Helipad_Data")
+    if input_dir.is_dir():
+        n = len(list_videos(input_dir))
+        log.info("health: default input_dir OK (%s, %d videos)", input_dir, n)
+    else:
+        log.warning("health: default input_dir missing (%s) — pass --source explicitly", input_dir)
+
+    if ok:
+        log.info("health: READY")
+        return 0
+    log.error("health: NOT READY")
+    return 1
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Helipad state pipeline (EfficientSAM3 + MixFormerV2-S)")
     parser.add_argument("--config", type=str, default=str(ROOT / "configs/default.yaml"))
@@ -465,10 +531,18 @@ def main() -> None:
     parser.add_argument("--device", type=str, default=None)
     parser.add_argument("--max-frames", type=int, default=None)
     parser.add_argument("--no-write", action="store_true", help="CSV only, skip annotated video")
+    parser.add_argument(
+        "--health",
+        action="store_true",
+        help="Validate config, MixFormer weights, and ORT/torch; exit 0/1 (no inference)",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
 
     setup_logging(args.verbose)
+    if args.health:
+        raise SystemExit(run_health(Path(args.config), args.device))
+
     cfg = load_config(Path(args.config))
     device = resolve_device(args.device or cfg.get("device", "auto"))
     paths = cfg.get("paths", {})
