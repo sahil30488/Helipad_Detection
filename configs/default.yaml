@@ -1,0 +1,93 @@
+# EfficientSAM3 (SAM3-LiteText) + MixFormerV2-S helipad state pipeline
+
+paths:
+  input_dir: Helipad_Data
+  output_dir: outputs
+  mixformer_onnx: weights/mixformer_v2_sim.onnx
+
+device: auto
+
+detection:
+  model_id: vil-uob/sam3-litetext-s0
+  # Helipad SAM score threshold.
+  score_threshold: 0.30
+  # Helicopter SAM score threshold. Multi-heli: keep candidates then pick closest to pad.
+  helicopter_score_threshold: 0.60
+  mask_threshold: 0.50
+  # Drop only implausibly large helipad boxes. Close-up shots legitimately fill
+  # half the frame, so a tight cap here silently loses the pad entirely.
+  max_helipad_area_frac: 0.60
+  # Keep locked heli on redetect unless another is closer to the pad by > this.
+  heli_switch_margin_px: 40.0
+  prompts:
+    - helicopter
+    - helipad
+
+tracking:
+  redetect_score: 0.50
+  redetect_both: false
+  # Disabled: periodic dual redetect couples heli/pad and causes identity jumps.
+  global_redetect_every_n_frames: 0
+  # Independent missing recovery only (does not redetect the other object).
+  missing_helicopter_redetect_every_n_frames: 10
+  missing_helipad_redetect_every_n_frames: 10
+  helicopter_track_every_n_frames: 3
+  helipad_track_every_n_frames: 35
+  # Landmark-style helipad: gate MixFormer jumps; clear after sustained miss.
+  # Hold last good pad this many frames, then unlock (handles "no pad in video").
+  helipad_hold_max_frames: 45
+  # Reject pad MixFormer updates whose IoU vs last good pad is below this.
+  helipad_min_update_iou: 0.35
+  # When unlocked / padless, only probe for a helipad this often.
+  helipad_search_every_n_frames: 30
+  # Do not refresh MixFormer online template for the pad (static landmark).
+  helipad_update_interval: 1000000000
+  search_factor: 4.5
+  search_size: 224
+  template_factor: 2.0
+  template_size: 112
+  update_interval: 200
+
+smoothing:
+  heli_ema_alpha: 0.35
+  helipad_ema_alpha: 0.20
+
+state_machine:
+  stationary_px: 8.0
+  stationary_frames: 8
+  area_window: 15
+  distance_window: 15
+  grow_ratio: 1.05
+  shrink_ratio: 0.95
+  distance_increase_ratio: 1.02
+  distance_decrease_ratio: 0.98
+  # Only while state is UNKNOWN — takeoff needs clearer distance growth;
+  # landing stay mild so approach can escape UNKNOWN.
+  unknown_distance_increase_ratio: 1.02
+  unknown_distance_decrease_ratio: 0.995
+  # Ignore X-gap takeoff while UNKNOWN unless |X|/|Y| is at least this large.
+  unknown_x_vs_y_min_ratio: 0.25
+  vote_window: 14
+  vote_majority: 10
+  # One vote threshold for every transition; physical movement thresholds below
+  # provide transition-specific hysteresis.
+  # Reversals also need real travel, measured as a fraction of the helipad diagonal.
+  # LANDING→TAKING_OFF stays hard (hover noise); TAKING_OFF→LANDING is softer
+  # so a real descent after climb is still announced.
+  landing_to_taking_off_move_frac: 0.25
+  taking_off_to_landing_move_frac: 0.15
+  landed_exit_move_frac: 0.15
+  # Initial landing uses the normal vote window for responsiveness. Initial
+  # takeoff additionally needs real travel, preventing false takeoff from drift.
+  unknown_to_taking_off_move_frac: 0.05
+  move_smooth_frames: 5
+  # Brief MixFormer / detection dropouts: keep history and hold published
+  # manoeuvre instead of flashing EMPTY. Sustained miss still clears.
+  heli_miss_hold_frames: 5
+  contact_dilate_px: 10
+  use_helipad_relative_area: true
+
+output:
+  codec: mp4v
+  annotated_suffix: _annotated.mp4
+  csv_name: detection_log.csv

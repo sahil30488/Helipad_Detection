@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "helipad-detection"
+version = "2.0.0"
+description = "Helipad state detection with EfficientSAM3 + MixFormerV2-S"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "transformers>=4.40.0",
+  "opencv-python-headless>=4.8.0",
+  "numpy>=1.24.0",
+  "PyYAML>=6.0",
+  "torch>=2.0.0",
+  "torchvision>=0.15.0",
+  "Pillow>=9.0.0",
+  "timm>=0.9.0",
+  "gradio>=4.0.0",
+  "onnxruntime-gpu>=1.19.2,<1.21",
+]
+
+[project.scripts]
+helipad-detect = "src.main:main"
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.black]
+line-length = 100
+target-version = ["py310"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]

@@ -1,0 +1,21 @@
+# Caches / envs
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+.DS_Store
+
+# Large media / local data / experiment outputs
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+*.onnx
+data/
+outputs/
+weights/
+.cursor/
