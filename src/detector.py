@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Tuple
+import gc
+import logging
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -10,6 +13,8 @@ from PIL import Image
 from transformers import AutoModel, AutoProcessor
 
 from src.types import BBoxXYXY, Detection, clip_xyxy
+
+log = logging.getLogger("helipad")
 
 DEFAULT_MODEL = "vil-uob/sam3-litetext-s0"
 
@@ -25,6 +30,27 @@ def _resolve_device(requested: str) -> torch.device:
     if req.startswith("cuda"):
         return torch.device(req if ":" in req else "cuda:0")
     return torch.device("cpu")
+
+
+@dataclass
+class _ImageEncoding:
+    """One frame prepared for segmentation, with vision features reused per prompt."""
+
+    image: Image.Image
+    target_sizes: Any
+    vision_embeds: Any = None
+
+
+@dataclass
+class _TextPrompt:
+    """Text features for one phrase, computed once and reused every frame.
+
+    Handed to the model as ``text_embeds``; its forward only reads
+    ``pooler_output``, so this stands in for the text encoder's output object.
+    """
+
+    pooler_output: torch.Tensor
+    attention_mask: Optional[torch.Tensor]
 
 
 def _centroid(xyxy: BBoxXYXY) -> Tuple[float, float]:
@@ -89,6 +115,8 @@ class EfficientSam3Detector:
         # Reject helipad boxes that cover too much of the frame (deck / water).
         max_helipad_area_frac: float = 0.30,
         heli_switch_margin_px: float = 40.0,
+        cache_prompts: Sequence[str] = ("helicopter", "helipad"),
+        drop_text_encoder: bool = True,
     ) -> None:
         self.model_id = model_id
         self.device = _resolve_device(device)
@@ -111,34 +139,141 @@ class EfficientSam3Detector:
         self.model.to(self.device)
         self.model.eval()
         self._dtype = next(self.model.parameters()).dtype
+        # SAM3-LiteText exposes the vision tower separately, so one frame encode can
+        # serve every prompt. Other checkpoints fall back to a full pass per prompt.
+        self._shared_vision = hasattr(self.model, "get_vision_features")
+        # Resizing 1008x1008 on CPU costs ~120ms because torch fans it across every
+        # core; on the GPU it is ~1.5ms. Cleared if the processor rejects the kwarg.
+        self._proc_device = str(self.device) if self.device.type == "cuda" else None
+
+        # The prompts never change at runtime, so their text features are constant.
+        # Computing them here lets the 81 MiB text tower be released; the cached
+        # tensors are 32 KiB and always match the checkpoint they came from.
+        self._text_cache: Dict[str, _TextPrompt] = {}
+        phrases = [p.strip().lower() for p in cache_prompts if str(p).strip()]
+        for phrase in dict.fromkeys(phrases):
+            self._text_cache[phrase] = self._encode_text(phrase)
+        if phrases and drop_text_encoder:
+            self._drop_text_encoder()
+
+    def _encode_text(self, phrase: str) -> _TextPrompt:
+        if self.model.text_encoder is None:
+            raise ValueError(
+                f"Prompt {phrase!r} was not cached at startup and the text encoder "
+                f"has been released. Cached prompts: {sorted(self._text_cache)}. "
+                "Pass it via cache_prompts, or construct with drop_text_encoder=False."
+            )
+        inputs = self._to_model(self.processor(text=phrase, return_tensors="pt"))
+        with torch.inference_mode():
+            outputs = self.model.get_text_features(
+                input_ids=inputs["input_ids"],
+                attention_mask=inputs.get("attention_mask"),
+                return_dict=True,
+            )
+        return _TextPrompt(
+            pooler_output=outputs.pooler_output.clone(),
+            attention_mask=inputs.get("attention_mask"),
+        )
+
+    def _drop_text_encoder(self) -> None:
+        """Release the text tower; every prompt now reads from ``_text_cache``."""
+        if self.model.text_encoder is None:
+            return
+        freed = sum(
+            p.numel() * p.element_size()
+            for m in (self.model.text_encoder, self.model.text_projection)
+            for p in m.parameters()
+        )
+        self.model.text_encoder = None
+        self.model.text_projection = None
+        gc.collect()
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+        log.info(
+            "Released SAM3 text encoder (%.1f MiB); %d prompt(s) cached: %s",
+            freed / 1024**2,
+            len(self._text_cache),
+            ", ".join(sorted(self._text_cache)),
+        )
+
+    def _text_features(self, phrase: str) -> _TextPrompt:
+        cached = self._text_cache.get(phrase)
+        return cached if cached is not None else self._encode_text(phrase)
 
     def _threshold_for(self, phrase: str) -> float:
         if phrase == "helicopter":
             return self.helicopter_score_threshold
         return self.score_threshold
 
-    def _segment_phrase(
-        self, image: Image.Image, phrase: str, score_threshold: float
-    ) -> List[Detection]:
-        inputs = self.processor(images=image, text=phrase, return_tensors="pt")
-        inputs = {k: v.to(self.device) if hasattr(v, "to") else v for k, v in inputs.items()}
-        for k, v in list(inputs.items()):
-            if torch.is_floating_point(v):
-                inputs[k] = v.to(dtype=self._dtype)
+    def _to_model(self, batch: Any) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for key, value in dict(batch).items():
+            if hasattr(value, "to"):
+                value = value.to(self.device)
+                if torch.is_floating_point(value):
+                    value = value.to(dtype=self._dtype)
+            out[key] = value
+        return out
 
-        with torch.inference_mode():
-            outputs = self.model(**inputs)
+    def _preprocess_image(self, image: Image.Image) -> Any:
+        if self._proc_device is not None:
+            try:
+                return self.processor(
+                    images=image, return_tensors="pt", device=self._proc_device
+                )
+            except TypeError:
+                self._proc_device = None
+        return self.processor(images=image, return_tensors="pt")
 
+    def _encode_image(self, image: Image.Image) -> _ImageEncoding:
+        """Run the SAM vision tower once; every prompt decodes against these features."""
+        if not self._shared_vision:
+            return _ImageEncoding(
+                image=image,
+                target_sizes=[[image.height, image.width]],
+            )
+
+        inputs = self._to_model(self._preprocess_image(image))
         target_sizes = inputs.get("original_sizes")
         if target_sizes is None:
             target_sizes = torch.tensor([[image.height, image.width]])
         target_sizes = target_sizes.tolist() if hasattr(target_sizes, "tolist") else target_sizes
 
+        with torch.inference_mode():
+            vision_embeds = self.model.get_vision_features(pixel_values=inputs["pixel_values"])
+        return _ImageEncoding(
+            image=image,
+            target_sizes=target_sizes,
+            vision_embeds=vision_embeds,
+        )
+
+    def _run_phrase(self, enc: _ImageEncoding, phrase: str) -> Any:
+        """Decode masks for one phrase against the frame's vision features."""
+        if enc.vision_embeds is not None:
+            vision: Dict[str, Any] = {"vision_embeds": enc.vision_embeds}
+        else:  # legacy path: checkpoint has no separable vision tower
+            inputs = self._to_model(self._preprocess_image(enc.image))
+            vision = {"pixel_values": inputs["pixel_values"]}
+
+        text = self._text_features(phrase)
+        with torch.inference_mode():
+            return self.model(
+                **vision,
+                text_embeds=text,
+                attention_mask=text.attention_mask,
+            )
+
+    def _segment_phrase(
+        self, enc: _ImageEncoding, phrase: str, score_threshold: float
+    ) -> List[Detection]:
+        image = enc.image
+        outputs = self._run_phrase(enc, phrase)
+
         results = self.processor.post_process_instance_segmentation(
             outputs,
             threshold=score_threshold,
             mask_threshold=self.mask_threshold,
-            target_sizes=target_sizes,
+            target_sizes=enc.target_sizes,
         )[0]
 
         masks = results.get("masks", [])
@@ -212,9 +347,11 @@ class EfficientSam3Detector:
             else float(heli_switch_margin_px)
         )
 
+        enc = self._encode_image(image)
+
         pad_xyxy = helipad_xyxy
         if "helipad" in phrases:
-            pad_dets = self._segment_phrase(image, "helipad", self._threshold_for("helipad"))
+            pad_dets = self._segment_phrase(enc, "helipad", self._threshold_for("helipad"))
             pad_dets = self._filter_helipad(pad_dets, frame_area)
             if pad_dets:
                 best["helipad"] = max(pad_dets, key=lambda d: d.score)
@@ -222,7 +359,7 @@ class EfficientSam3Detector:
 
         if "helicopter" in phrases:
             heli_dets = self._segment_phrase(
-                image, "helicopter", self._threshold_for("helicopter")
+                enc, "helicopter", self._threshold_for("helicopter")
             )
             best["helicopter"] = select_helicopter(
                 heli_dets,
@@ -235,7 +372,7 @@ class EfficientSam3Detector:
         for phrase in phrases:
             if phrase in ("helicopter", "helipad"):
                 continue
-            dets = self._segment_phrase(image, phrase, self._threshold_for(phrase))
+            dets = self._segment_phrase(enc, phrase, self._threshold_for(phrase))
             if dets:
                 best[phrase] = max(dets, key=lambda d: d.score)
         return best

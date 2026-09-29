@@ -23,6 +23,9 @@ detection:
   prompts:
     - helicopter
     - helipad
+  # Encode the prompts above once at startup, then free the text tower (81 MiB).
+  # Set false if prompts must be chosen after the detector is built.
+  drop_text_encoder: true
 
 tracking:
   redetect_score: 0.50

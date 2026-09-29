@@ -60,6 +60,7 @@ REQUIRED_CONFIG_KEYS: Dict[str, Any] = {
         "max_helipad_area_frac",
         "heli_switch_margin_px",
         "prompts",
+        "drop_text_encoder",
     ),
     "tracking": (
         "redetect_score",
@@ -217,6 +218,8 @@ def build_pipeline(cfg: Dict[str, Any], device: str) -> HelipadPipeline:
         mask_threshold=float(det_cfg.get("mask_threshold", 0.50)),
         max_helipad_area_frac=float(det_cfg.get("max_helipad_area_frac", 0.60)),
         heli_switch_margin_px=float(det_cfg.get("heli_switch_margin_px", 40.0)),
+        cache_prompts=tuple(det_cfg.get("prompts", ("helicopter", "helipad"))),
+        drop_text_encoder=bool(det_cfg.get("drop_text_encoder", True)),
     )
     sm = StateMachine(
         stationary_px=float(sm_cfg.get("stationary_px", 8.0)),
